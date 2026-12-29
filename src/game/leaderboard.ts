@@ -5,6 +5,8 @@ import { cleanName } from "../lib/cleanName";
 import { errorMessage } from "../lib/format";
 import { subscribeChanges } from "../lib/goodbuild/live";
 import { isMiniPay, subscribeWallet, walletState } from "../lib/goodbuild/wallet";
+import { useDbSession } from "../lib/useDb";
+import { useRead } from "../lib/hooks";
 import { useDisplayNames } from "../lib/useDisplayNames";
 /**
  * The game's leaderboard. Playing is free and needs no wallet; only posting a score does.
@@ -50,6 +52,11 @@ interface ScoreValue {
   extra?: string;
 }
 
+/** The player's own card, as saved in the "profiles" collection. Only the display name goes on the board. */
+interface ProfileValue {
+  displayName?: string;
+}
+
 export type PostResult = "saved" | "not-best" | "cancelled" | "failed";
 
 const NAME_KEY = "board:name";
@@ -87,9 +94,23 @@ export function useLeaderboard(options: { collection?: string; chain?: ChainBoar
   const chainRef = useRef(options.chain);
   chainRef.current = options.chain;
   const chainId = options.chain?.id ?? "";
-  // The player's own saved card name, when they have one: it goes on their rows instead of the name
-  // typed with a score, and is what the post form starts with.
-  const cardName = cleanName(options.displayName ?? "");
+  // The signed-in player's own player card, so their row carries the name they saved even before the
+  // public list of names has come back. Reading it needs their sign-in, which is shared with ProfileCard.
+  const session = useDbSession();
+  const ownCard = useRead(
+    () => collection<ProfileValue>("profiles").get("profile"),
+    [session.wallet],
+    Boolean(session.signedIn),
+  );
+  const ownName = cleanName(String(ownCard.data?.value?.displayName ?? ""));
+  // Their saved name wins over a name passed in, which is what the post form falls back to.
+  const cardName = ownName || cleanName(options.displayName ?? "");
+
+  // Everyone's saved display name goes on their rows, so the board reads as names rather than
+  // wallet addresses. Loaded whether or not there are scores yet, so the first paint of a row has a name.
+  const cards = useDisplayNames({ limit: Math.max(100, size * 4) });
+  const cardRef = useRef(cards);
+  cardRef.current = cards;
 
   const [top, setTop] = useState<BoardEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -105,6 +126,7 @@ export function useLeaderboard(options: { collection?: string; chain?: ChainBoar
     setError(null);
     try {
       const chain = chainRef.current;
+      const names = cardRef.current;
       const [saved, onChain] = await Promise.all([
         collection<ScoreValue>(name)
           .list({ orderBy: "score", dir: "desc", limit: Math.min(size * 2, 100) })
@@ -113,7 +135,7 @@ export function useLeaderboard(options: { collection?: string; chain?: ChainBoar
               .filter((r) => r.owner?.startsWith("0x"))
               .map((r) => ({
                 wallet: r.owner!.toLowerCase(),
-                name: cleanName(String(r.value?.name ?? "")) || "Player",
+                name: names.nameOf(r.owner!) || cleanName(String(r.value?.name ?? "")) || "Player",
                 score: Math.max(0, Number(r.value?.score) || 0),
                 ...(typeof r.value?.extra === "string" ? { extra: r.value.extra } : {}),
               })),
@@ -121,7 +143,9 @@ export function useLeaderboard(options: { collection?: string; chain?: ChainBoar
         // A contract that can't be read (not deployed here, no network) leaves the saved scores showing.
         chain ? chain.top().catch(() => [] as BoardEntry[]) : Promise.resolve([] as BoardEntry[]),
       ]);
-      setTop(merge([...saved, ...onChain], size));
+      // A contract board carries the wallet's address only: a saved name goes on top of it too.
+      const onChainNamed = onChain.map((e) => (names.nameOf(e.wallet) ? { ...e, name: names.nameOf(e.wallet) } : e));
+      setTop(merge([...saved, ...onChainNamed], size));
       loaded.current = true;
     } catch (e) {
       setError(errorMessage(e));
@@ -136,6 +160,15 @@ export function useLeaderboard(options: { collection?: string; chain?: ChainBoar
   // Someone's new score (a saved-data write or a MiniPay transaction), the tab coming back, a refresh
   // button: fetch again (D159). No timer: scores change when a game ends, not every few seconds.
   useEffect(() => subscribeChanges(() => load(), { on: ["data", "tx", "wallet", "focus", "manual"] }), [load]);
+
+  // Someone saved or changed their display name: the rows keep their order and scores, only the
+  // names change, so the board is repainted without fetching the scores again.
+  useEffect(() => {
+    setTop((rows) => rows.map((e) => {
+      const saved = cardRef.current.nameOf(e.wallet) || (e.wallet === account ? cardName : "");
+      return saved && saved !== e.name ? { ...e, name: saved } : e;
+    }));
+  }, [cards.updatedAt, account, cardName]);
 
   /** Post a finished run. Asks for the wallet when needed. Never throws: read the result and board.error. */
   const post = useCallback(
@@ -177,15 +210,29 @@ export function useLeaderboard(options: { collection?: string; chain?: ChainBoar
     [name, load, cardName],
   );
 
-  // Everyone's saved display name goes on their rows, so the board reads as names rather than
-  // wallet addresses. The player's own card name (when they have one) is the fallback for their row.
-  const cards = useDisplayNames({ enabled: top.length > 0, limit: Math.max(100, size * 4) });
+  // Names are put on the rows as they are drawn, from the saved cards and the player's own card, so a
+  // name that was just saved shows at once and stays right whatever order the reads come back in.
   const rows = top.map((e) => {
     const saved = cards.nameOf(e.wallet) || (e.wallet === account ? cardName : "");
-    return saved ? { ...e, name: saved } : e;
+    return saved && saved !== e.name ? { ...e, name: saved } : e;
   });
   const mine = account ? rows.find((e) => e.wallet === account) : undefined;
-  return { top: rows, mine, account, loading, error, posting, post, retry: load, inMiniPay: isMiniPay(), cardName, namesLoading: cards.loading, namesError: cards.error };
+  return {
+    top: rows,
+    mine,
+    account,
+    loading,
+    error,
+    posting,
+    post,
+    retry: load,
+    inMiniPay: isMiniPay(),
+    cardName,
+    namesLoading: cards.loading,
+    namesError: cards.error,
+    namesUpdatedAt: cards.updatedAt,
+    refreshNames: cards.refresh,
+  };
 }
 
 export type LeaderboardState = ReturnType<typeof useLeaderboard>;

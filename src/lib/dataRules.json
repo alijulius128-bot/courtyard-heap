@@ -1,0 +1,17 @@
+{
+  "collections": {
+    "scores": {
+      "create": "signed-in",
+      "read": ["writer", "anyone"],
+      "fields": { "name": "string", "score": "number", "extra": "string" }
+    },
+    "profiles": {
+      "create": "signed-in",
+      "read": ["writer", "anyone"],
+      "update": ["writer"],
+      "delete": ["writer"],
+      "public": ["displayName"],
+      "fields": { "displayName": "string", "bio": "string" }
+    }
+  }
+}
